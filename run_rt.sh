@@ -1,86 +1,81 @@
+
 #!/usr/bin/env bash
-set -euo pipefail
+
+set -Eeuo pipefail
 
 BIN="${SOD_RAW_BIN:-./sod_raw}"
 CPU_CORE="${CPU_CORE:-2}"
-RT_PRIO="${RT_PRIO:-50}"
 
-USER_ARGS=("$@")
-
-ORIG_GOVERNOR=""
-ORIG_THP_ENABLED=""
-ORIG_THP_DEFRAG=""
-ORIG_SMT_ONLINE=""
-DMA_FD=""
-CPU_GOVERNOR_GLOB="/sys/devices/system/cpu/cpu${CPU_CORE}/cpufreq/scaling_governor"
-THP_ENABLED_PATH="/sys/kernel/mm/transparent_hugepage/enabled"
-THP_DEFRAG_PATH="/sys/kernel/mm/transparent_hugepage/defrag"
-
-find_smt_sibling() {
-  local target="$1"
-  local topo="/sys/devices/system/cpu/cpu${target}/topology/thread_siblings_list"
-  [[ -r "$topo" ]] || return 0
-  IFS=',' read -r -a sibs < "$(printf '%s' "$topo")"
-  for cpu in "${sibs[@]}"; do
-    if [[ "$cpu" != "$target" ]]; then
-      printf '%s\n' "$cpu"
-      return 0
-    fi
-  done
-}
-
-SMT_SIBLING="$(find_smt_sibling "$CPU_CORE" || true)"
+OLD_GOVERNOR=""
+GOVERNOR_FILE=""
+OLD_THP=""
+THP_FILE=""
+LATENCY_FD=""
 
 cleanup() {
-  set +e
-  if [[ -n "$DMA_FD" ]]; then
-    exec {DMA_FD}>&-
-  fi
-  if [[ -n "$ORIG_SMT_ONLINE" && -n "$SMT_SIBLING" && -w "/sys/devices/system/cpu/cpu${SMT_SIBLING}/online" ]]; then
-    printf '%s\n' "$ORIG_SMT_ONLINE" > "/sys/devices/system/cpu/cpu${SMT_SIBLING}/online"
-  fi
-  if [[ -n "$ORIG_GOVERNOR" && -w "$CPU_GOVERNOR_GLOB" ]]; then
-    printf '%s\n' "$ORIG_GOVERNOR" > "$CPU_GOVERNOR_GLOB"
-  fi
-  if [[ -n "$ORIG_THP_ENABLED" && -w "$THP_ENABLED_PATH" ]]; then
-    printf '%s\n' "$ORIG_THP_ENABLED" > "$THP_ENABLED_PATH"
-  fi
-  if [[ -n "$ORIG_THP_DEFRAG" && -w "$THP_DEFRAG_PATH" ]]; then
-    printf '%s\n' "$ORIG_THP_DEFRAG" > "$THP_DEFRAG_PATH"
-  fi
+    set +e
+
+    if [[ -n "$LATENCY_FD" ]]; then
+        exec {LATENCY_FD}>&-
+    fi
+
+    if [[ -n "$GOVERNOR_FILE" && -n "$OLD_GOVERNOR" ]]; then
+        echo "$OLD_GOVERNOR" | sudo tee "$GOVERNOR_FILE" >/dev/null
+    fi
+
+    if [[ -n "$THP_FILE" && -n "$OLD_THP" ]]; then
+        echo "$OLD_THP" | sudo tee "$THP_FILE" >/dev/null
+    fi
 }
-trap cleanup EXIT INT TERM
 
-if [[ -w /dev/cpu_dma_latency ]]; then
-  exec {DMA_FD}>/dev/cpu_dma_latency
-  printf '\x00\x00\x00\x00' >&"$DMA_FD"
+trap cleanup EXIT
+
+if [[ $EUID -ne 0 ]]; then
+    echo "Запусти скрипт через sudo:"
+    echo "sudo $0 $*"
+    exit 1
 fi
 
-if [[ -n "$SMT_SIBLING" && -r "/sys/devices/system/cpu/cpu${SMT_SIBLING}/online" && -w "/sys/devices/system/cpu/cpu${SMT_SIBLING}/online" ]]; then
-  ORIG_SMT_ONLINE="$(cat "/sys/devices/system/cpu/cpu${SMT_SIBLING}/online")"
-  if [[ "$ORIG_SMT_ONLINE" == "1" ]]; then
-    printf '0\n' > "/sys/devices/system/cpu/cpu${SMT_SIBLING}/online"
-  fi
+if [[ ! -x "$BIN" ]]; then
+    echo "Ошибка: исполняемый файл $BIN не найден."
+    echo "Сначала собери проект."
+    exit 1
 fi
 
-if [[ -r "$CPU_GOVERNOR_GLOB" && -w "$CPU_GOVERNOR_GLOB" ]]; then
-  ORIG_GOVERNOR="$(cat "$CPU_GOVERNOR_GLOB")"
-  printf 'performance\n' > "$CPU_GOVERNOR_GLOB"
+if ! taskset -c "$CPU_CORE" true 2>/dev/null; then
+    echo "Ошибка: CPU_CORE=$CPU_CORE недоступен."
+    echo "Доступные ядра:"
+    taskset -pc $$
+    exit 1
 fi
 
-if [[ -r "$THP_ENABLED_PATH" && -w "$THP_ENABLED_PATH" ]]; then
-  ORIG_THP_ENABLED="$(sed -n 's/.*\[\([^]]*\)\].*/\1/p' "$THP_ENABLED_PATH")"
-  printf 'never\n' > "$THP_ENABLED_PATH"
+GOVERNOR_FILE="/sys/devices/system/cpu/cpu${CPU_CORE}/cpufreq/scaling_governor"
+
+if [[ -w "$GOVERNOR_FILE" ]]; then
+    OLD_GOVERNOR="$(cat "$GOVERNOR_FILE")"
+    echo performance > "$GOVERNOR_FILE" || true
 fi
 
-if [[ -r "$THP_DEFRAG_PATH" && -w "$THP_DEFRAG_PATH" ]]; then
-  ORIG_THP_DEFRAG="$(sed -n 's/.*\[\([^]]*\)\].*/\1/p' "$THP_DEFRAG_PATH")"
-  printf 'never\n' > "$THP_DEFRAG_PATH"
+THP_FILE="/sys/kernel/mm/transparent_hugepage/enabled"
+
+if [[ -w "$THP_FILE" ]]; then
+    OLD_THP="$(cat "$THP_FILE")"
+    echo never > "$THP_FILE" || true
 fi
 
-DEFAULT_ARGS=(
-  --cpu-affinity "$CPU_CORE"
-  --rt-prio "$RT_PRIO"
-)
+if [[ -e /dev/cpu_dma_latency ]]; then
+    exec {LATENCY_FD}>/dev/cpu_dma_latency
+    printf '\0\0\0\0' >&"$LATENCY_FD" || true
+fi
 
-exec taskset -c "$CPU_CORE" "$BIN" "${DEFAULT_ARGS[@]}" "${USER_ARGS[@]}"
+echo "Запуск raw Ethernet"
+echo "Бинарник: $BIN"
+echo "Ядро CPU: $CPU_CORE"
+echo
+
+set +e
+taskset -c "$CPU_CORE" "$BIN" "$@"
+STATUS=$?
+set -e
+
+exit "$STATUS"
