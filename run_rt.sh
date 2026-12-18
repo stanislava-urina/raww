@@ -1,4 +1,3 @@
-
 #!/usr/bin/env bash
 
 set -Eeuo pipefail
@@ -20,11 +19,11 @@ cleanup() {
     fi
 
     if [[ -n "$GOVERNOR_FILE" && -n "$OLD_GOVERNOR" ]]; then
-        echo "$OLD_GOVERNOR" | sudo tee "$GOVERNOR_FILE" >/dev/null
+        printf '%s\n' "$OLD_GOVERNOR" > "$GOVERNOR_FILE" || true
     fi
 
     if [[ -n "$THP_FILE" && -n "$OLD_THP" ]]; then
-        echo "$OLD_THP" | sudo tee "$THP_FILE" >/dev/null
+        printf '%s\n' "$OLD_THP" > "$THP_FILE" || true
     fi
 }
 
@@ -32,7 +31,7 @@ trap cleanup EXIT
 
 if [[ $EUID -ne 0 ]]; then
     echo "Запусти скрипт через sudo:"
-    echo "sudo $0 $*"
+    echo "sudo $0$*"
     exit 1
 fi
 
@@ -43,9 +42,7 @@ if [[ ! -x "$BIN" ]]; then
 fi
 
 if ! taskset -c "$CPU_CORE" true 2>/dev/null; then
-    echo "Ошибка: CPU_CORE=$CPU_CORE недоступен."
-    echo "Доступные ядра:"
-    taskset -pc $$
+    echo "Ошибка: CPU_CORE=$CPU_CORE недоступен." echo "Доступные ядра:" taskset -pc $$
     exit 1
 fi
 
@@ -53,14 +50,14 @@ GOVERNOR_FILE="/sys/devices/system/cpu/cpu${CPU_CORE}/cpufreq/scaling_governor"
 
 if [[ -w "$GOVERNOR_FILE" ]]; then
     OLD_GOVERNOR="$(cat "$GOVERNOR_FILE")"
-    echo performance > "$GOVERNOR_FILE" || true
+    printf 'performance\n' > "$GOVERNOR_FILE" || true
 fi
 
 THP_FILE="/sys/kernel/mm/transparent_hugepage/enabled"
 
 if [[ -w "$THP_FILE" ]]; then
     OLD_THP="$(cat "$THP_FILE")"
-    echo never > "$THP_FILE" || true
+    printf 'never\n' > "$THP_FILE" || true
 fi
 
 if [[ -e /dev/cpu_dma_latency ]]; then

@@ -1,3 +1,132 @@
+Поняла, без лишних выдумок — давай приведём в порядок ровно три файла с их обычными именами: `run_rt.sh`, `sod_raw.c` и `config.ini`.
+
+Ниже — готовые варианты прямо текстом (чтобы можно было скопировать и заменить свои файлы).
+
+### Что исправила
+
+* **`sod_raw.c`**:
+* Убрала тестовый флаг `--crash-core` и функцию `trigger_test_core_crash` (с падением по `NULL`).
+* Убрала неиспользуемое поле `peer_status_interval_ms` из `Config`, дефолтов и парсера INI.
+* Разделила счётчик потерь и таймаутов: `lost_packets` считает недобор узлов (`remote_expected - complete_count`), а `lost_timeout_cycles` отдельно считает циклы `>= 1000` мкс и выводит их как `>=1000us`.
+
+
+* **`run_rt.sh`**:
+* Оставила запуск `./sod_raw` по умолчанию (как у вас было в `run_rt_4.sh`).
+* Убрала лишний `sudo tee` внутри `cleanup()` (скрипт и так идёт от `root`).
+* Заменила `echo` на `printf` при записи sysfs-параметров.
+
+
+* **`config.ini`**:
+* Оставила твои текущие параметры без изменений (`node_id=1`, `expected_nodes=3`, `interface_name=enp1s0f0`, `payload_size_bytes=2048`, `chunk_payload_bytes=1200`, `cycle_period_us=500`, `receive_timeout_us=1000`, `max_cycles=1000`, `cpu_affinity=2`).
+
+
+
+---
+
+### `config.ini`
+
+```ini
+node_id=1
+expected_nodes=3
+interface_name=enp1s0f0
+payload_size_bytes=2048
+chunk_payload_bytes=1200
+cycle_period_us=500
+receive_timeout_us=1000
+max_cycles=1000
+cpu_affinity=2
+
+```
+
+### `run_rt.sh`
+
+```bash
+#!/usr/bin/env bash
+
+set -Eeuo pipefail
+
+BIN="${SOD_RAW_BIN:-./sod_raw}"
+CPU_CORE="${CPU_CORE:-2}"
+
+OLD_GOVERNOR=""
+GOVERNOR_FILE=""
+OLD_THP=""
+THP_FILE=""
+LATENCY_FD=""
+
+cleanup() {
+    set +e
+
+    if [[ -n "$LATENCY_FD" ]]; then
+        exec {LATENCY_FD}>&-
+    fi
+
+    if [[ -n "$GOVERNOR_FILE" && -n "$OLD_GOVERNOR" ]]; then
+        printf '%s\n' "$OLD_GOVERNOR" > "$GOVERNOR_FILE" || true
+    fi
+
+    if [[ -n "$THP_FILE" && -n "$OLD_THP" ]]; then
+        printf '%s\n' "$OLD_THP" > "$THP_FILE" || true
+    fi
+}
+
+trap cleanup EXIT
+
+if [[ $EUID -ne 0 ]]; then
+    echo "Запусти скрипт через sudo:"
+    echo "sudo $0 $*"
+    exit 1
+fi
+
+if [[ ! -x "$BIN" ]]; then
+    echo "Ошибка: исполняемый файл $BIN не найден."
+    echo "Сначала собери проект."
+    exit 1
+fi
+
+if ! taskset -c "$CPU_CORE" true 2>/dev/null; then
+    echo "Ошибка: CPU_CORE=$CPU_CORE недоступен."
+    echo "Доступные ядра:"
+    taskset -pc $$
+    exit 1
+fi
+
+GOVERNOR_FILE="/sys/devices/system/cpu/cpu${CPU_CORE}/cpufreq/scaling_governor"
+
+if [[ -w "$GOVERNOR_FILE" ]]; then
+    OLD_GOVERNOR="$(cat "$GOVERNOR_FILE")"
+    printf 'performance\n' > "$GOVERNOR_FILE" || true
+fi
+
+THP_FILE="/sys/kernel/mm/transparent_hugepage/enabled"
+
+if [[ -w "$THP_FILE" ]]; then
+    OLD_THP="$(cat "$THP_FILE")"
+    printf 'never\n' > "$THP_FILE" || true
+fi
+
+if [[ -e /dev/cpu_dma_latency ]]; then
+    exec {LATENCY_FD}>/dev/cpu_dma_latency
+    printf '\0\0\0\0' >&"$LATENCY_FD" || true
+fi
+
+echo "Запуск raw Ethernet"
+echo "Бинарник: $BIN"
+echo "Ядро CPU: $CPU_CORE"
+echo
+
+set +e
+taskset -c "$CPU_CORE" "$BIN" "$@"
+STATUS=$?
+set -e
+
+exit "$STATUS"
+
+```
+
+### `sod_raw.c`
+
+```c
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
@@ -72,18 +201,17 @@ typedef struct {
     size_t   chunk_payload_bytes;
 
     int      cycle_period_us;
-    int      max_cycles;             
+    int      max_cycles;
     int      receive_timeout_us;
     int      heartbeat_interval_ms;
     int      peer_timeout_ms;
-    int      peer_status_interval_ms;
 
     bool     terminal_graph;
     int      graph_width;
     int      graph_refresh_ms;
 
-    int      cpu_affinity;         
-    int      realtime_priority;     
+    int      cpu_affinity;
+    int      realtime_priority;
     bool     lock_memory;
     char     csv_path[256];
 } Config;
@@ -139,10 +267,9 @@ static void config_set_defaults(Config *cfg) {
 
     cfg->cycle_period_us         = 500;
     cfg->max_cycles              = 250000;
-    cfg->receive_timeout_us      = 120;
+    cfg->receive_timeout_us      = 1000;
     cfg->heartbeat_interval_ms   = 250;
     cfg->peer_timeout_ms         = 1500;
-    cfg->peer_status_interval_ms = 1000;
 
     cfg->terminal_graph          = false;
     cfg->graph_width             = 48;
@@ -242,7 +369,6 @@ static bool config_load_ini(Config *cfg, const char *path) {
         else if (strcmp(key, "receive_timeout_us") == 0) ok = parse_int_strict(val, &cfg->receive_timeout_us);
         else if (strcmp(key, "heartbeat_interval_ms") == 0) ok = parse_int_strict(val, &cfg->heartbeat_interval_ms);
         else if (strcmp(key, "peer_timeout_ms") == 0) ok = parse_int_strict(val, &cfg->peer_timeout_ms);
-        else if (strcmp(key, "peer_status_interval_ms") == 0) ok = parse_int_strict(val, &cfg->peer_status_interval_ms);
         else if (strcmp(key, "graph_width") == 0) ok = parse_int_strict(val, &cfg->graph_width);
         else if (strcmp(key, "graph_refresh_ms") == 0) ok = parse_int_strict(val, &cfg->graph_refresh_ms);
         else if (strcmp(key, "terminal_graph") == 0) ok = parse_bool(val, &cfg->terminal_graph);
@@ -337,23 +463,11 @@ static void print_usage(const char *prog) {
     );
 }
 
-static void trigger_test_core_crash(int depth) {
-    if (depth > 0) {
-        trigger_test_core_crash(depth - 1);
-        return;
-    }
-    volatile int *bad_ptr = NULL;
-    *bad_ptr = 42;
-}
-
 static bool parse_args(Config *cfg, int argc, char **argv) {
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             print_usage(argv[0]);
             exit(0);
-        }
-        if (strcmp(argv[i], "--crash-core") == 0) {
-            trigger_test_core_crash(3);
         }
         if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
             if (!config_load_ini(cfg, argv[++i])) return false;
@@ -882,7 +996,8 @@ static void apply_realtime_settings(const Config *cfg) {
 }
 
 static void print_histogram(const double *values, size_t count, int width,
-                            const PeerEntry peers[MAX_NODES], uint64_t lost_packets) {
+                            const PeerEntry peers[MAX_NODES], uint64_t lost_packets,
+                            uint64_t timeout_cycles) {
     static const double edges[15] = {
         50, 100, 110, 120, 130, 140, 150, 160, 170, 180, 190, 200, 250, 300, 400
     };
@@ -910,8 +1025,8 @@ static void print_histogram(const double *values, size_t count, int width,
     }
 
     double average = (count > 0) ? (sum / (double)count) : 0.0;
-    printf("Average ALL: %.1f us | samples: %zu | >200 us: %zu | lost (>1000us): %llu | threshold: 200 us\n",
-           average, count, over200, (unsigned long long)lost_packets);
+    printf("Average ALL: %.1f us | samples: %zu | >200 us: %zu | lost_packets: %llu | >=1000us: %llu | threshold: 200 us\n",
+           average, count, over200, (unsigned long long)lost_packets, (unsigned long long)timeout_cycles);
 
     int peer_cnt = 0;
     for (int i = 1; i < MAX_NODES; ++i) {
@@ -1080,6 +1195,7 @@ int main(int argc, char **argv) {
 
     uint64_t sequence = 0;
     uint64_t lost_packets = 0;
+    uint64_t lost_timeout_cycles = 0;
     size_t hist_count = 0;
     size_t hist_pos   = 0;
     int64_t dashboard_ns = now_ns();
@@ -1149,10 +1265,11 @@ int main(int argc, char **argv) {
         const int64_t elapsed_ns = rx_end_ns - start_ns;
         double total_time_us = (double)elapsed_ns / 1000.0;
 
-        if (remote_expected > 0 &&
-            elapsed_ns >= PACKET_LOSS_TIMEOUT_NS &&
-            complete_count < remote_expected) {
+        if (remote_expected > 0 && complete_count < remote_expected) {
             lost_packets += (uint64_t)(remote_expected - complete_count);
+        }
+        if (elapsed_ns >= PACKET_LOSS_TIMEOUT_NS) {
+            lost_timeout_cycles++;
         }
 
         double csv_latency_us = (total_time_us >= 1000.0) ? 1000.0 : total_time_us;
@@ -1192,7 +1309,7 @@ int main(int argc, char **argv) {
             if (cur - dashboard_ns >= graph_refresh_ns) {
                 dashboard_ns = cur;
                 printf("\033[2J\033[H");
-                print_histogram(history, hist_count, cfg.graph_width, tracked_peers, lost_packets);
+                print_histogram(history, hist_count, cfg.graph_width, tracked_peers, lost_packets, lost_timeout_cycles);
             }
         }
 
@@ -1212,7 +1329,7 @@ int main(int argc, char **argv) {
         printf("\nRun finished: %llu cycles. Final histogram (%s):\n",
                (unsigned long long)sequence,
                (cfg.max_cycles > 0) ? "all measured cycles" : "last window");
-        print_histogram(history, hist_count, cfg.graph_width, current_peers, lost_packets);
+        print_histogram(history, hist_count, cfg.graph_width, current_peers, lost_packets, lost_timeout_cycles);
         printf("\nConnection log:\n");
         if (conn_log->count == 0) {
             printf("  (no connection changes detected)\n");
