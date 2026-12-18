@@ -1,151 +1,86 @@
 #!/usr/bin/env bash
-set -uo pipefail
+set -euo pipefail
 
-NODE_ID=1
-EXPECTED_NODES=2
-WAIT_FOR_NODES=1
-INTERFACE_NAME="auto"
-INTERFACE_IP="192.168.1.33"
-DEST_MAC="03:00:00:00:00:01"
-DATA_ETHERTYPE="0x88B5"
-DISCOVERY_ETHERTYPE="0x88B6"
+BIN="${SOD_RAW_BIN:-./sod_raw}"
+CPU_CORE="${CPU_CORE:-2}"
+RT_PRIO="${RT_PRIO:-50}"
 
-PAYLOAD_BYTES=2048
-CHUNK_BYTES=1200
-CYCLE_PERIOD_US=500
-MAX_CYCLES=250000
-RECEIVE_TIMEOUT_US=120
-HEARTBEAT_MS=250
-PEER_TIMEOUT_MS=1500
+USER_ARGS=("$@")
 
-TERMINAL_GRAPH=0
-GRAPH_WIDTH=48
-GRAPH_REFRESH_MS=100
-
-CPU_AFFINITY=2
-RT_PRIORITY=50
-LOCK_MEMORY=1
-
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-SRC="${SCRIPT_DIR}/sod_raw.c"
-BIN="${SCRIPT_DIR}/sod_raw"
-
-if [[ ! -f "$SRC" ]]; then
-    echo "Ошибка: исходный файл '$SRC' не найден." >&2
-    exit 1
-fi
-
-FORCE_REBUILD=0
-SHOW_HELP=0
-CFG_CPU="$CPU_AFFINITY"
-USER_ARGS=()
-
-i=1
-argc=$#
-args=("$@")
-while [[ $i -le$argc ]]; do
-    arg="${args[$((i-1))]}"
-    case "$arg" in
-        --rebuild)
-            FORCE_REBUILD=1
-            ;;
-        -h|--help)
-            SHOW_HELP=1
-            USER_ARGS+=("$arg")
-            ;;
-        --cpu)
-            USER_ARGS+=("$arg")
-            if [[ $i -lt$argc ]]; then
-                i=$((i + 1))
-                CFG_CPU="${args[$((i-1))]}"
-                USER_ARGS+=("$CFG_CPU")
-            fi
-            ;;
-        --cpu=*)
-            CFG_CPU="${arg#--cpu=}"
-            USER_ARGS+=("$arg")
-            ;;
-        *)
-            USER_ARGS+=("$arg")
-            ;;
-    esac
-    i=$((i + 1))
-done
-
-if [[ $FORCE_REBUILD -eq 1 \vert{}\vert{} ! -x "$BIN" || "$SRC" -nt "$BIN" ]]; then
-    if ! command -v gcc >/dev/null 2>&1; then
-        echo "Ошибка: компилятор gcc не найден. Установите: sudo apt install build-essential" >&2
-        exit 1
-    fi
-    echo "[BUILD] Компиляция $SRC ->$BIN ..."
-    gcc -std=gnu11 -O3 -march=native -mtune=native -flto -DNDEBUG -Wall -Wextra -pthread "$SRC" -o "$BIN" || exit 1
-fi
-
-if [[ $SHOW_HELP -eq 1 ]]; then
-    "$BIN" --help
-    echo ""
-    echo "Дополнительный флаг run_rt.sh:"
-    echo "  --rebuild                    Принудительно пересобрать sod_raw из sod_raw.c"
-    exit 0
-fi
-
-if [[ $EUID -ne 0 ]]; then
-    exec sudo bash "$0" "${USER_ARGS[@]}"
-fi
-
-declare -A ORIG_GOVERNOR
-declare -A ORIG_SYSCTL
-OFFLINED_SIBLINGS=()
+ORIG_GOVERNOR=""
 ORIG_THP_ENABLED=""
 ORIG_THP_DEFRAG=""
-CLEANED_UP=0
+ORIG_SMT_ONLINE=""
+DMA_FD=""
+CPU_GOVERNOR_GLOB="/sys/devices/system/cpu/cpu${CPU_CORE}/cpufreq/scaling_governor"
+THP_ENABLED_PATH="/sys/kernel/mm/transparent_hugepage/enabled"
+THP_DEFRAG_PATH="/sys/kernel/mm/transparent_hugepage/defrag"
 
-cleanup() {
-    if [[ $CLEANED_UP -eq 1 ]]; then
-        return
+find_smt_sibling() {
+  local target="$1"
+  local topo="/sys/devices/system/cpu/cpu${target}/topology/thread_siblings_list"
+  [[ -r "$topo" ]] || return 0
+  IFS=',' read -r -a sibs < "$(printf '%s' "$topo")"
+  for cpu in "${sibs[@]}"; do
+    if [[ "$cpu" != "$target" ]]; then
+      printf '%s\n' "$cpu"
+      return 0
     fi
-    CLEANED_UP=1
-    set +e
-
-    exec 3>&- 2>/dev/null
-
-    for sib in "${OFFLINED_SIBLINGS[@]}"; do
-        echo 1 > "/sys/devices/system/cpu/cpu${sib}/online" 2>/dev/null
-    done
-
-    for gov_file in "${!ORIG_GOVERNOR[@]}"; do
-        echo "${ORIG_GOVERNOR[$gov_file]}" > "$gov_file" 2>/dev/null
-    done
-
-    if [[ -n "$ORIG_THP_ENABLED" && -w /sys/kernel/mm/transparent_hugepage/enabled ]]; then
-        echo "$ORIG_THP_ENABLED" > /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null
-    fi
-    if [[ -n "$ORIG_THP_DEFRAG" && -w /sys/kernel/mm/transparent_hugepage/defrag ]]; then
-        echo "$ORIG_THP_DEFRAG" > /sys/kernel/mm/transparent_hugepage/defrag 2>/dev/null
-    fi
-
-    for key in "${!ORIG_SYSCTL[@]}"; do
-        sysctl -w "${key}=${ORIG_SYSCTL[$key]}" >/dev/null 2>&1
-    done
-
-    echo "[RESTORE] Все параметры ядра, SMT и энергосбережения возвращены в исходное состояние."
+  done
 }
 
+SMT_SIBLING="$(find_smt_sibling "$CPU_CORE" || true)"
+
+cleanup() {
+  set +e
+  if [[ -n "$DMA_FD" ]]; then
+    exec {DMA_FD}>&-
+  fi
+  if [[ -n "$ORIG_SMT_ONLINE" && -n "$SMT_SIBLING" && -w "/sys/devices/system/cpu/cpu${SMT_SIBLING}/online" ]]; then
+    printf '%s\n' "$ORIG_SMT_ONLINE" > "/sys/devices/system/cpu/cpu${SMT_SIBLING}/online"
+  fi
+  if [[ -n "$ORIG_GOVERNOR" && -w "$CPU_GOVERNOR_GLOB" ]]; then
+    printf '%s\n' "$ORIG_GOVERNOR" > "$CPU_GOVERNOR_GLOB"
+  fi
+  if [[ -n "$ORIG_THP_ENABLED" && -w "$THP_ENABLED_PATH" ]]; then
+    printf '%s\n' "$ORIG_THP_ENABLED" > "$THP_ENABLED_PATH"
+  fi
+  if [[ -n "$ORIG_THP_DEFRAG" && -w "$THP_DEFRAG_PATH" ]]; then
+    printf '%s\n' "$ORIG_THP_DEFRAG" > "$THP_DEFRAG_PATH"
+  fi
+}
 trap cleanup EXIT INT TERM
 
-echo "[RT-TUNE] Применение оптимизаций ядра Linux (целевое ядро CPU=${CFG_CPU})..."
-
 if [[ -w /dev/cpu_dma_latency ]]; then
-    exec 3>/dev/cpu_dma_latency
-    printf '\x00\x00\x00\x00' >&3
+  exec {DMA_FD}>/dev/cpu_dma_latency
+  printf '\x00\x00\x00\x00' >&"$DMA_FD"
 fi
 
-SIB_FILE="/sys/devices/system/cpu/cpu${CFG_CPU}/topology/thread_siblings_list"
-if [[ "$CFG_CPU" =~ ^[0-9]+$ && "$CFG_CPU" -ge 0 && -f "$SIB_FILE" ]]; then
-    SIBLINGS=$(tr ',' '\n' < "$SIB_FILE" | awk -F'-' '{
-        if (NF == 2) { for (i=$1; i<=$2; i++) print i }
-        else print $1
-    }')
-    for sib in $SIBLINGS; do
-        if [[ "$sib" != "$CFG_CPU" && -w "/sys/devices/system/cpu/cpu${sib}/online" ]]; then
-            if [[ "$(cat "/sys/devices/system/cpu/cpu${sib}/online")" == "1
+if [[ -n "$SMT_SIBLING" && -r "/sys/devices/system/cpu/cpu${SMT_SIBLING}/online" && -w "/sys/devices/system/cpu/cpu${SMT_SIBLING}/online" ]]; then
+  ORIG_SMT_ONLINE="$(cat "/sys/devices/system/cpu/cpu${SMT_SIBLING}/online")"
+  if [[ "$ORIG_SMT_ONLINE" == "1" ]]; then
+    printf '0\n' > "/sys/devices/system/cpu/cpu${SMT_SIBLING}/online"
+  fi
+fi
+
+if [[ -r "$CPU_GOVERNOR_GLOB" && -w "$CPU_GOVERNOR_GLOB" ]]; then
+  ORIG_GOVERNOR="$(cat "$CPU_GOVERNOR_GLOB")"
+  printf 'performance\n' > "$CPU_GOVERNOR_GLOB"
+fi
+
+if [[ -r "$THP_ENABLED_PATH" && -w "$THP_ENABLED_PATH" ]]; then
+  ORIG_THP_ENABLED="$(sed -n 's/.*\[\([^]]*\)\].*/\1/p' "$THP_ENABLED_PATH")"
+  printf 'never\n' > "$THP_ENABLED_PATH"
+fi
+
+if [[ -r "$THP_DEFRAG_PATH" && -w "$THP_DEFRAG_PATH" ]]; then
+  ORIG_THP_DEFRAG="$(sed -n 's/.*\[\([^]]*\)\].*/\1/p' "$THP_DEFRAG_PATH")"
+  printf 'never\n' > "$THP_DEFRAG_PATH"
+fi
+
+DEFAULT_ARGS=(
+  --cpu-affinity "$CPU_CORE"
+  --rt-prio "$RT_PRIO"
+)
+
+exec taskset -c "$CPU_CORE" "$BIN" "${DEFAULT_ARGS[@]}" "${USER_ARGS[@]}"

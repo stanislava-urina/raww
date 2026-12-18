@@ -26,9 +26,9 @@
 #define SOD_BEACON_MAGIC 0x534f4448u
 #define MAX_NODES        256
 #define RING_CAP         1000
-#define INF_CSV_INIT_CAP 65536
 #define MAX_FRAME_SIZE   1522
 #define MAX_CONN_LOG     4096
+#define PACKET_LOSS_TIMEOUT_NS 1000000LL /* 1000 us */
 
 #pragma pack(push, 1)
 typedef struct {
@@ -82,11 +82,9 @@ typedef struct {
     int      graph_width;
     int      graph_refresh_ms;
 
-    int      cpu_affinity;           
-    int      realtime_priority;      
+    int      cpu_affinity;         
+    int      realtime_priority;     
     bool     lock_memory;
-
-    char     csv_path[256];        
 } Config;
 
 static volatile sig_atomic_t g_stop = 0;
@@ -152,7 +150,6 @@ static void config_set_defaults(Config *cfg) {
     cfg->cpu_affinity            = 2;
     cfg->realtime_priority       = 50;
     cfg->lock_memory             = true;
-    cfg->csv_path[0]             = '\0';
 }
 
 static bool parse_bool(const char *s, bool *out) {
@@ -250,7 +247,6 @@ static bool config_load_ini(Config *cfg, const char *path) {
         else if (strcmp(key, "cpu_affinity") == 0) ok = parse_int_strict(val, &cfg->cpu_affinity);
         else if (strcmp(key, "realtime_priority") == 0) ok = parse_int_strict(val, &cfg->realtime_priority);
         else if (strcmp(key, "lock_memory") == 0) ok = parse_bool(val, &cfg->lock_memory);
-        else if (strcmp(key, "csv_out") == 0) snprintf(cfg->csv_path, sizeof(cfg->csv_path), "%s", val);
 
         if (!ok) {
             fprintf(stderr, "ERROR: Invalid value for config key '%s': %s\n", key, val);
@@ -332,10 +328,18 @@ static void print_usage(const char *prog) {
         "  --cpu <idx|-1>               CPU core affinity for RT loop (default: 2)\n"
         "  --rt-prio <0..99>            SCHED_FIFO priority, 0=off (default: 50)\n"
         "  --lock-mem <0|1>             mlockall RAM lock (default: 1)\n"
-        "  --csv <path>                 Save all cycle measurements to CSV after run\n"
         "  -h, --help                   Show this help\n",
         prog
     );
+}
+
+static void trigger_test_core_crash(int depth) {
+    if (depth > 0) {
+        trigger_test_core_crash(depth - 1);
+        return;
+    }
+    volatile int *bad_ptr = NULL;
+    *bad_ptr = 42;
 }
 
 static bool parse_args(Config *cfg, int argc, char **argv) {
@@ -343,6 +347,9 @@ static bool parse_args(Config *cfg, int argc, char **argv) {
         if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             print_usage(argv[0]);
             exit(0);
+        }
+        if (strcmp(argv[i], "--crash-core") == 0) {
+            trigger_test_core_crash(3);
         }
         if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
             if (!config_load_ini(cfg, argv[++i])) return false;
@@ -404,7 +411,6 @@ static bool parse_args(Config *cfg, int argc, char **argv) {
         else if (strcmp(arg, "--cpu") == 0) ok = parse_int_strict(val, &cfg->cpu_affinity);
         else if (strcmp(arg, "--rt-prio") == 0) ok = parse_int_strict(val, &cfg->realtime_priority);
         else if (strcmp(arg, "--lock-mem") == 0) ok = parse_bool(val, &cfg->lock_memory);
-        else if (strcmp(arg, "--csv") == 0) snprintf(cfg->csv_path, sizeof(cfg->csv_path), "%s", val);
         else {
             fprintf(stderr, "ERROR: Unknown option: %s\n", arg);
             return false;
@@ -870,24 +876,16 @@ static void apply_realtime_settings(const Config *cfg) {
     }
 }
 
-static const double HIST_EDGES[15] = {
-    50, 100, 110, 120, 130, 140, 150, 160, 170, 180, 190, 200, 250, 300, 400
-};
-
-static const char *HIST_LABELS[16] = {
-    "0-50", "50-100", "100-110", "110-120", "120-130", "130-140",
-    "140-150", "150-160", "160-170", "170-180", "180-190", "190-200",
-    "200-250", "250-300", "300-400", ">400"
-};
-
-static inline int hist_bin_index(double v) {
-    int b = 0;
-    while (b < 15 && v >= HIST_EDGES[b]) ++b;
-    return b;
-}
-
 static void print_histogram(const double *values, size_t count, int width,
-                            const PeerEntry peers[MAX_NODES]) {
+                            const PeerEntry peers[MAX_NODES], uint64_t lost_packets) {
+    static const double edges[15] = {
+        50, 100, 110, 120, 130, 140, 150, 160, 170, 180, 190, 200, 250, 300, 400
+    };
+    static const char *labels[16] = {
+        "0-50", "50-100", "100-110", "110-120", "120-130", "130-140",
+        "140-150", "150-160", "160-170", "170-180", "180-190", "190-200",
+        "200-250", "250-300", "300-400", ">400"
+    };
     size_t bins[16] = {0};
     double sum = 0.0;
     size_t over200 = 0;
@@ -896,7 +894,9 @@ static void print_histogram(const double *values, size_t count, int width,
         double v = values[i];
         sum += v;
         if (v > 200.0) ++over200;
-        ++bins[hist_bin_index(v)];
+        int b = 0;
+        while (b < 15 && v >= edges[b]) ++b;
+        ++bins[b];
     }
 
     size_t maximum = 1;
@@ -905,8 +905,8 @@ static void print_histogram(const double *values, size_t count, int width,
     }
 
     double average = (count > 0) ? (sum / (double)count) : 0.0;
-    printf("Average ALL: %.1f us | samples: %zu | >200 us: %zu | threshold: 200 us\n",
-           average, count, over200);
+    printf("Average ALL: %.1f us | samples: %zu | >200 us: %zu | lost (>1000us): %llu | threshold: 200 us\n",
+           average, count, over200, (unsigned long long)lost_packets);
 
     int peer_cnt = 0;
     for (int i = 1; i < MAX_NODES; ++i) {
@@ -923,48 +923,11 @@ static void print_histogram(const double *values, size_t count, int width,
     for (int i = 0; i < 16; ++i) {
         int bar_len = (int)(((double)bins[i] / (double)maximum) * (double)width);
         if (bar_len < 0) bar_len = 0;
-        printf("%8s us | ", HIST_LABELS[i]);
+        printf("%8s us | ", labels[i]);
         for (int k = 0; k < bar_len; ++k) putchar('#');
         printf(" (%zu)\n", bins[i]);
     }
     fflush(stdout);
-}
-
-static void save_csv_report(const char *path,
-                            const uint64_t *cycles,
-                            const double *latencies_us,
-                            const uint16_t *complete_peers,
-                            size_t count,
-                            const size_t total_bins[16]) {
-    if (!path || path[0] == '\0' || count == 0) return;
-
-    FILE *f = fopen(path, "w");
-    if (!f) {
-        fprintf(stderr, "WARN: Cannot open CSV '%s' for writing: %s\n",
-                path, strerror(errno));
-        return;
-    }
-    fprintf(f, "cycle,latency_us,complete_peers\n");
-    for (size_t i = 0; i < count; ++i) {
-        fprintf(f, "%llu,%.3f,%u\n",
-                (unsigned long long)cycles[i],
-                latencies_us[i],
-                (unsigned int)complete_peers[i]);
-    }
-    fclose(f);
-    printf("\nSaved cycle measurements CSV: %s (%zu rows)\n", path, count);
-
-    char hist_path[300];
-    snprintf(hist_path, sizeof(hist_path), "%s.hist.csv", path);
-    FILE *fh = fopen(hist_path, "w");
-    if (fh) {
-        fprintf(fh, "bin,count\n");
-        for (int i = 0; i < 16; ++i) {
-            fprintf(fh, "%s,%zu\n", HIST_LABELS[i], total_bins[i]);
-        }
-        fclose(fh);
-        printf("Saved histogram summary CSV:  %s\n", hist_path);
-    }
 }
 
 typedef struct {
@@ -1009,10 +972,9 @@ int main(int argc, char **argv) {
     uint8_t dst_mac[ETH_ALEN] = {0};
     if (!parse_mac(cfg.dest_mac, dst_mac)) return 1;
 
-    printf("SOD raw-ethernet node=%d iface=%s dest=%s ethertype=0x%04x payload=%zu bytes chunk=%zu%s%s\n",
+    printf("SOD raw-ethernet node=%d iface=%s dest=%s ethertype=0x%04x payload=%zu bytes chunk=%zu\n",
            cfg.node_id, ifname, cfg.dest_mac, cfg.data_ethertype,
-           cfg.payload_size_bytes, cfg.chunk_payload_bytes,
-           cfg.csv_path[0] ? " csv=" : "", cfg.csv_path);
+           cfg.payload_size_bytes, cfg.chunk_payload_bytes);
     fflush(stdout);
 
     DataNet net;
@@ -1038,17 +1000,8 @@ int main(int argc, char **argv) {
     double  *history           = (double *)calloc(hist_cap, sizeof(double));
     ConnLog *conn_log          = (ConnLog *)calloc(1, sizeof(ConnLog));
 
-    const bool want_csv  = (cfg.csv_path[0] != '\0');
-    size_t csv_cap       = want_csv ? ((cfg.max_cycles > 0) ? (size_t)cfg.max_cycles : INF_CSV_INIT_CAP) : 0;
-    uint64_t *csv_cycles = want_csv ? (uint64_t *)calloc(csv_cap, sizeof(uint64_t)) : NULL;
-    double   *csv_lat    = want_csv ? (double *)calloc(csv_cap, sizeof(double))     : NULL;
-    uint16_t *csv_peers  = want_csv ? (uint16_t *)calloc(csv_cap, sizeof(uint16_t)) : NULL;
-    size_t csv_count     = 0;
-    size_t total_bins[16] = {0};
-
     if (!payload || !node_payload_pool || !node_seen_pool ||
-        !chunk_buf || !history || !conn_log ||
-        (want_csv && (!csv_cycles || !csv_lat || !csv_peers))) {
+        !chunk_buf || !history || !conn_log) {
         fprintf(stderr, "ERROR: Out of memory during initialization\n");
         free(payload);
         free(node_payload_pool);
@@ -1056,9 +1009,6 @@ int main(int argc, char **argv) {
         free(chunk_buf);
         free(history);
         free(conn_log);
-        free(csv_cycles);
-        free(csv_lat);
-        free(csv_peers);
         discovery_stop(&discovery);
         data_net_close(&net);
         return 1;
@@ -1113,6 +1063,7 @@ int main(int argc, char **argv) {
     }
 
     uint64_t sequence = 0;
+    uint64_t lost_packets = 0;
     size_t hist_count = 0;
     size_t hist_pos   = 0;
     int64_t dashboard_ns = now_ns();
@@ -1180,7 +1131,12 @@ int main(int argc, char **argv) {
 
         const int64_t rx_end_ns = now_ns();
         const double total_time_us = (double)(rx_end_ns - start_ns) / 1000.0;
-        total_bins[hist_bin_index(total_time_us)]++;
+
+        if (remote_expected > 0 &&
+            (rx_end_ns - start_ns) >= PACKET_LOSS_TIMEOUT_NS &&
+            complete_count < remote_expected) {
+            lost_packets += (uint64_t)(remote_expected - complete_count);
+        }
 
         if (cfg.max_cycles > 0) {
             if (hist_count < hist_cap) {
@@ -1190,27 +1146,6 @@ int main(int argc, char **argv) {
             history[hist_pos] = total_time_us;
             hist_pos = (hist_pos + 1) % RING_CAP;
             if (hist_count < RING_CAP) hist_count++;
-        }
-
-        if (want_csv) {
-            if (csv_count == csv_cap && cfg.max_cycles == 0) {
-                size_t new_cap = csv_cap * 2;
-                uint64_t *nc = (uint64_t *)realloc(csv_cycles, new_cap * sizeof(uint64_t));
-                double   *nl = (double *)realloc(csv_lat, new_cap * sizeof(double));
-                uint16_t *np = (uint16_t *)realloc(csv_peers, new_cap * sizeof(uint16_t));
-                if (nc && nl && np) {
-                    csv_cycles = nc;
-                    csv_lat    = nl;
-                    csv_peers  = np;
-                    csv_cap    = new_cap;
-                }
-            }
-            if (csv_count < csv_cap) {
-                csv_cycles[csv_count] = sequence;
-                csv_lat[csv_count]    = total_time_us;
-                csv_peers[csv_count]  = (uint16_t)complete_count;
-                csv_count++;
-            }
         }
 
         unsigned int cur_ver = atomic_load_explicit(&discovery.version, memory_order_acquire);
@@ -1232,7 +1167,7 @@ int main(int argc, char **argv) {
             if (cur - dashboard_ns >= graph_refresh_ns) {
                 dashboard_ns = cur;
                 printf("\033[2J\033[H");
-                print_histogram(history, hist_count, cfg.graph_width, tracked_peers);
+                print_histogram(history, hist_count, cfg.graph_width, tracked_peers, lost_packets);
             }
         }
 
@@ -1252,7 +1187,7 @@ int main(int argc, char **argv) {
         printf("\nRun finished: %llu cycles. Final histogram (%s):\n",
                (unsigned long long)sequence,
                (cfg.max_cycles > 0) ? "all measured cycles" : "last window");
-        print_histogram(history, hist_count, cfg.graph_width, current_peers);
+        print_histogram(history, hist_count, cfg.graph_width, current_peers, lost_packets);
         printf("\nConnection log:\n");
         if (conn_log->count == 0) {
             printf("  (no connection changes detected)\n");
@@ -1260,10 +1195,6 @@ int main(int argc, char **argv) {
             for (size_t i = 0; i < conn_log->count; ++i) {
                 printf("  %s\n", conn_log->entries[i]);
             }
-        }
-        if (want_csv) {
-            save_csv_report(cfg.csv_path, csv_cycles, csv_lat, csv_peers,
-                            csv_count, total_bins);
         }
         fflush(stdout);
     }
@@ -1276,8 +1207,5 @@ int main(int argc, char **argv) {
     free(chunk_buf);
     free(history);
     free(conn_log);
-    free(csv_cycles);
-    free(csv_lat);
-    free(csv_peers);
     return 0;
 }
