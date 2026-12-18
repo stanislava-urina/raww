@@ -28,7 +28,7 @@
 #define RING_CAP               1000
 #define MAX_FRAME_SIZE         1522
 #define MAX_CONN_LOG           4096
-#define PACKET_LOSS_TIMEOUT_NS 1000000LL /* 1000 us */
+#define PACKET_LOSS_TIMEOUT_NS 1000000LL
 
 #pragma pack(push, 1)
 typedef struct {
@@ -1155,7 +1155,6 @@ int main(int argc, char **argv) {
             lost_packets += (uint64_t)(remote_expected - complete_count);
         }
 
-        /* Зажимаем значение в CSV до 1000.0 мкс, чтобы соответствовать формату node1_adjusted-v4.csv */
         double csv_latency_us = (total_time_us >= 1000.0) ? 1000.0 : total_time_us;
         if (csv_file) {
             fprintf(csv_file, "%llu,%.3f,%llu\n",
