@@ -22,12 +22,12 @@
 #include <time.h>
 #include <unistd.h>
 
-#define SOD_DATA_MAGIC   0x534f4432u
-#define SOD_BEACON_MAGIC 0x534f4448u
-#define MAX_NODES        256
-#define RING_CAP         1000
-#define MAX_FRAME_SIZE   1522
-#define MAX_CONN_LOG     4096
+#define SOD_DATA_MAGIC         0x534f4432u
+#define SOD_BEACON_MAGIC       0x534f4448u
+#define MAX_NODES              256
+#define RING_CAP               1000
+#define MAX_FRAME_SIZE         1522
+#define MAX_CONN_LOG           4096
 #define PACKET_LOSS_TIMEOUT_NS 1000000LL /* 1000 us */
 
 #pragma pack(push, 1)
@@ -85,6 +85,7 @@ typedef struct {
     int      cpu_affinity;         
     int      realtime_priority;     
     bool     lock_memory;
+    char     csv_path[256];
 } Config;
 
 static volatile sig_atomic_t g_stop = 0;
@@ -150,6 +151,7 @@ static void config_set_defaults(Config *cfg) {
     cfg->cpu_affinity            = 2;
     cfg->realtime_priority       = 50;
     cfg->lock_memory             = true;
+    snprintf(cfg->csv_path, sizeof(cfg->csv_path), "%s", "node1.csv");
 }
 
 static bool parse_bool(const char *s, bool *out) {
@@ -247,6 +249,7 @@ static bool config_load_ini(Config *cfg, const char *path) {
         else if (strcmp(key, "cpu_affinity") == 0) ok = parse_int_strict(val, &cfg->cpu_affinity);
         else if (strcmp(key, "realtime_priority") == 0) ok = parse_int_strict(val, &cfg->realtime_priority);
         else if (strcmp(key, "lock_memory") == 0) ok = parse_bool(val, &cfg->lock_memory);
+        else if (strcmp(key, "csv_path") == 0) snprintf(cfg->csv_path, sizeof(cfg->csv_path), "%s", val);
 
         if (!ok) {
             fprintf(stderr, "ERROR: Invalid value for config key '%s': %s\n", key, val);
@@ -328,6 +331,7 @@ static void print_usage(const char *prog) {
         "  --cpu <idx|-1>               CPU core affinity for RT loop (default: 2)\n"
         "  --rt-prio <0..99>            SCHED_FIFO priority, 0=off (default: 50)\n"
         "  --lock-mem <0|1>             mlockall RAM lock (default: 1)\n"
+        "  --csv <path>                 CSV output file path (default: node1.csv)\n"
         "  -h, --help                   Show this help\n",
         prog
     );
@@ -411,6 +415,7 @@ static bool parse_args(Config *cfg, int argc, char **argv) {
         else if (strcmp(arg, "--cpu") == 0) ok = parse_int_strict(val, &cfg->cpu_affinity);
         else if (strcmp(arg, "--rt-prio") == 0) ok = parse_int_strict(val, &cfg->realtime_priority);
         else if (strcmp(arg, "--lock-mem") == 0) ok = parse_bool(val, &cfg->lock_memory);
+        else if (strcmp(arg, "--csv") == 0) snprintf(cfg->csv_path, sizeof(cfg->csv_path), "%s", val);
         else {
             fprintf(stderr, "ERROR: Unknown option: %s\n", arg);
             return false;
@@ -1014,6 +1019,17 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    FILE *csv_file = NULL;
+    if (cfg.csv_path[0] != '\0') {
+        csv_file = fopen(cfg.csv_path, "w");
+        if (!csv_file) {
+            fprintf(stderr, "WARN: Cannot open CSV file '%s': %s\n",
+                    cfg.csv_path, strerror(errno));
+        } else {
+            fprintf(csv_file, "cycle,latency_us,lost_packets\n");
+        }
+    }
+
     uint32_t rng = (uint32_t)cfg.node_id * 2654435761u + 1u;
     for (size_t i = 0; i < cfg.payload_size_bytes; ++i) {
         rng ^= rng << 13;
@@ -1130,12 +1146,22 @@ int main(int argc, char **argv) {
         }
 
         const int64_t rx_end_ns = now_ns();
-        const double total_time_us = (double)(rx_end_ns - start_ns) / 1000.0;
+        const int64_t elapsed_ns = rx_end_ns - start_ns;
+        double total_time_us = (double)elapsed_ns / 1000.0;
 
         if (remote_expected > 0 &&
-            (rx_end_ns - start_ns) >= PACKET_LOSS_TIMEOUT_NS &&
+            elapsed_ns >= PACKET_LOSS_TIMEOUT_NS &&
             complete_count < remote_expected) {
             lost_packets += (uint64_t)(remote_expected - complete_count);
+        }
+
+        /* Зажимаем значение в CSV до 1000.0 мкс, чтобы соответствовать формату node1_adjusted-v4.csv */
+        double csv_latency_us = (total_time_us >= 1000.0) ? 1000.0 : total_time_us;
+        if (csv_file) {
+            fprintf(csv_file, "%llu,%.3f,%llu\n",
+                    (unsigned long long)sequence,
+                    csv_latency_us,
+                    (unsigned long long)lost_packets);
         }
 
         if (cfg.max_cycles > 0) {
@@ -1199,6 +1225,9 @@ int main(int argc, char **argv) {
         fflush(stdout);
     }
 
+    if (csv_file) {
+        fclose(csv_file);
+    }
     discovery_stop(&discovery);
     data_net_close(&net);
     free(payload);
