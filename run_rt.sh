@@ -56,7 +56,7 @@ fi
 THP_FILE="/sys/kernel/mm/transparent_hugepage/enabled"
 
 if [[ -w "$THP_FILE" ]]; then
-    OLD_THP="$(cat "$THP_FILE")"
+    OLD_THP="$(sed -n 's/.*\[\([^]]*\)\].*/\1/p' "$THP_FILE")"
     printf 'never\n' > "$THP_FILE" || true
 fi
 
